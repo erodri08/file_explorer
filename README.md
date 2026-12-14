@@ -11,50 +11,67 @@ A macOS app for browsing files and editing metadata.
 
 Features include metadata editing, cover art, image conversion, file renaming, date editing, sorting, and previews.
 
-## Setup
+## Install the App
 
-Install Python with Tk:
+You need a Python with Tk 8.6+ (only to build the app, not to run it):
 
 ```bash
 brew install python-tk
 ```
 
-Install **ffmpeg** for video metadata and thumbnails:
+Build **Media Manager.app**:
 
 ```bash
-brew install ffmpeg
+./packaging/build_macos.sh
 ```
 
-Install **poppler** for PDF thumbnails (optional):
+The app appears at `dist/Media Manager.app`. Double-click it to open, or drag it into **Applications**.
+To build it and move it into `/Applications` in one step (no copy is left in `dist`):
 
 ```bash
-brew install poppler
+./packaging/build_macos.sh --install
 ```
 
-### Run the App
+The app is self-contained: Python and all libraries are bundled inside it.
 
-Double-click **`Run Media Manager.command`**.
+### Optional tools
 
-On first run, the launcher will:
-
-1. Find a compatible Python installation.
-2. Create a `.venv` in the app folder.
-3. Install the required dependencies.
-4. Launch the app.
-
-After setup, simply double-click the launcher to start the app.
-
-If macOS blocks the file, right-click → **Open** → **Open**.
-
-### Manual Setup
-
-If you prefer to run it from Terminal:
+These are found automatically (in `/opt/homebrew/bin` or `/usr/local/bin`) when the app runs:
 
 ```bash
-cd /path/to/media-manager
+brew install ffmpeg    # video metadata and thumbnails
+brew install poppler   # PDF thumbnails
+xcode-select --install # SetFile, for changing the macOS "Created" date
+```
+
+## Development
+
+```bash
 python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
-.venv/bin/python3 media_manager.py
+.venv/bin/pip install -e ".[dev]"
+.venv/bin/python -m media_manager   # run from source
+.venv/bin/pytest                    # run tests
+```
+
+### Project layout
+
+```
+media_manager/
+  app.py              entry point (main)
+  config.py           file-type groups, external tool paths
+  utils.py            file kind, sizes, filesystem dates
+  imaging.py          image conversion, list thumbnails
+  handlers/           one metadata handler per file type
+    base.py           BaseHandler interface + fallback
+    images.py         EXIF (JPEG/TIFF), PNG, other images
+    video.py          ffmpeg-backed video tags
+    audio.py          MP3/WAV/FLAC/OGG/M4A tags + cover art
+    documents.py      PDF, Word, Excel, PowerPoint
+  ui/
+    main_window.py    toolbar, sortable file list, thumbnails
+    detail_panel.py   preview + editor panel
+packaging/            PyInstaller spec, icon, macOS build script
+tests/                pytest suite
 ```
 
 ## Usage
@@ -70,8 +87,3 @@ python3 -m venv .venv
 * Video metadata editing requires ffmpeg.
 * PNG/BMP/WEBP do not support embedded EXIF dates.
 * DOCX/XLSX/PPTX files must be closed before saving.
-* Changing the macOS Created date requires `SetFile`:
-
-  ```bash
-  xcode-select --install
-  ```
