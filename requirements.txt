@@ -1,11 +1,8 @@
 # Runtime dependencies (also listed in pyproject.toml).
-customtkinter>=5.2.0
+PySide6-Essentials>=6.8
+PySide6-Addons>=6.8
 Pillow>=10.0.0
+pillow-heif>=0.13.0
 piexif>=1.1.3
 mutagen>=1.47.0
 pypdf>=4.0.0
-python-docx>=1.1.0
-openpyxl>=3.1.0
-python-pptx>=0.6.23
-# HEIC (iPhone photo) support. Usually also needs: brew install libheif
-pillow-heif>=0.13.0

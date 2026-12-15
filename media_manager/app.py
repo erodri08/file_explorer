@@ -1,44 +1,57 @@
 """Application entry point."""
 
-import shutil
-import subprocess
+import os
 import sys
-import tkinter as tk
+from pathlib import Path
 
-from media_manager import APP_NAME
+os.environ.setdefault("QT_LOGGING_RULES", "qt.multimedia.ffmpeg*=false")
+
+from PySide6.QtCore import QEvent
+from PySide6.QtWidgets import QApplication
+
+from media_manager import APP_NAME, __version__
+from media_manager.settings import Settings
+from media_manager.ui import theme
 
 
-def _check_tk_version():
-    """macOS's built-in Python ships an old Tk (8.5) that renders blank windows
-    on modern macOS instead of erroring. Catch that early with a clear message."""
-    if tk.TkVersion >= 8.6:
-        return
-    message = (
-        f"{APP_NAME} needs Tk 8.6 or newer to display its window, but this "
-        f"Python is using Tk {tk.TkVersion}.\n\n"
-        "This usually happens with macOS's built-in Python. Install a Python "
-        "with a modern Tk (brew install python-tk) and run the app with it, "
-        "or use the packaged Media Manager.app."
-    )
-    print(message, file=sys.stderr)
-    if sys.platform == "darwin" and shutil.which("osascript"):
-        safe_msg = message.replace('"', '\\"')
-        subprocess.run(["osascript", "-e",
-                        f'display alert "Outdated Tk version" message "{safe_msg}"'])
-    sys.exit(1)
+class Application(QApplication):
+    """Also handles folders/files dropped on the Dock icon or opened with the app."""
+
+    def __init__(self, argv):
+        super().__init__(argv)
+        self.window = None
+        self._pending_open = None
+
+    def event(self, event):
+        if event.type() == QEvent.Type.FileOpen:
+            path = Path(event.file())
+            if self.window:
+                self.window.open_folder_or_file(path)
+            else:
+                self._pending_open = path
+            return True
+        return super().event(event)
 
 
 def main():
-    _check_tk_version()
+    app = Application(sys.argv)
+    app.setApplicationName(APP_NAME)
+    app.setApplicationDisplayName(APP_NAME)
+    app.setApplicationVersion(__version__)
+    app.setOrganizationName("MediaManager")
 
-    # Imported after the Tk check so an old Tk fails with a helpful message.
-    import customtkinter as ctk
+    settings = Settings()
+    theme.apply_theme(app, settings)
 
     from media_manager.ui.main_window import MainWindow
-
-    ctk.set_appearance_mode("system")
-    ctk.set_default_color_theme("blue")
-    MainWindow().mainloop()
+    window = MainWindow(settings)
+    app.window = window
+    if app._pending_open:
+        window.open_folder_or_file(app._pending_open)
+    elif len(sys.argv) > 1 and Path(sys.argv[1]).exists():
+        window.open_folder_or_file(Path(sys.argv[1]).resolve())
+    window.show()
+    sys.exit(app.exec())
 
 
 if __name__ == "__main__":

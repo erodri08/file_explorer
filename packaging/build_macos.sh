@@ -9,12 +9,12 @@ cd "$(dirname "$0")/.."
 APP_NAME="Media Manager"
 VENV=".venv"
 
-# Pick a Python whose Tk is 8.6+ (macOS's built-in Python shows a blank window).
+# Pick a Python 3.11 or newer (Homebrew's, or python.org's).
+PY_OK='import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)'
 find_python() {
     for candidate in python3.14 python3.13 python3.12 python3.11 python3 \
                      /opt/homebrew/bin/python3 /usr/local/bin/python3; do
-        if command -v "$candidate" >/dev/null 2>&1 &&
-           "$candidate" -c 'import sys, tkinter; sys.exit(0 if tkinter.TkVersion >= 8.6 else 1)' 2>/dev/null; then
+        if command -v "$candidate" >/dev/null 2>&1 && "$candidate" -c "$PY_OK" 2>/dev/null; then
             command -v "$candidate"
             return 0
         fi
@@ -22,10 +22,9 @@ find_python() {
     return 1
 }
 
-if [ ! -x "$VENV/bin/python" ] ||
-   ! "$VENV/bin/python" -c 'import sys, tkinter; sys.exit(0 if tkinter.TkVersion >= 8.6 else 1)' 2>/dev/null; then
+if [ ! -x "$VENV/bin/python" ] || ! "$VENV/bin/python" -c "$PY_OK" 2>/dev/null; then
     PYTHON=$(find_python) || {
-        echo "No Python with Tk 8.6+ found. Install one with:  brew install python-tk" >&2
+        echo "Python 3.11+ not found. Install it with:  brew install python" >&2
         exit 1
     }
     echo "Creating virtual environment with $PYTHON"

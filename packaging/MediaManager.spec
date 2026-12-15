@@ -2,7 +2,7 @@
 # Build with:  ./packaging/build_macos.sh   (or: pyinstaller packaging/MediaManager.spec)
 
 import os
-from PyInstaller.utils.hooks import collect_data_files, collect_submodules
+from PyInstaller.utils.hooks import collect_submodules
 
 from media_manager import APP_NAME, __version__
 
@@ -12,9 +12,12 @@ ICON = os.path.join(HERE, "AppIcon.icns")
 a = Analysis(
     [os.path.join(HERE, "entry.py")],
     pathex=[os.path.dirname(HERE)],
-    datas=collect_data_files("customtkinter") + collect_data_files("docx") + collect_data_files("pptx"),
-    hiddenimports=collect_submodules("media_manager") + ["pillow_heif"],
-    excludes=["pytest"],
+    hiddenimports=collect_submodules("media_manager") + [
+        "pillow_heif", "PySide6.QtMultimedia", "PySide6.QtMultimediaWidgets",
+    ],
+    excludes=["tkinter", "pytest", "PySide6.QtWebEngineCore", "PySide6.QtWebEngineWidgets",
+              "PySide6.QtQuick", "PySide6.QtQml", "PySide6.Qt3DCore", "PySide6.QtCharts",
+              "PySide6.QtDataVisualization", "PySide6.QtPdf"],
 )
 pyz = PYZ(a.pure)
 
@@ -41,6 +44,14 @@ app = BUNDLE(
         "CFBundleShortVersionString": __version__,
         "NSHighResolutionCapable": True,
         "NSRequiresAquaSystemAppearance": False,  # follow light/dark mode
-        "LSMinimumSystemVersion": "11.0",
+        "LSMinimumSystemVersion": "12.0",
+        "LSApplicationCategoryType": "public.app-category.productivity",
+        # Lets you drop folders/files onto the Dock icon to open them.
+        "CFBundleDocumentTypes": [{
+            "CFBundleTypeName": "Folders and Files",
+            "CFBundleTypeRole": "Viewer",
+            "LSHandlerRank": "Alternate",
+            "LSItemContentTypes": ["public.folder", "public.item"],
+        }],
     },
 )
