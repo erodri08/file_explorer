@@ -13,6 +13,7 @@ _FALLBACKS = {
     "speaker.slash.fill": "audio-volume-muted",
     "folder": "folder",
     "plus": "list-add",
+    "xmark.circle": "edit-clear",
 }
 
 

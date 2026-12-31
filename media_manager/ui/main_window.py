@@ -360,6 +360,7 @@ class MainWindow(QMainWindow):
         self._apply_view_mode(self.settings.get("view/mode"))
 
     def closeEvent(self, event):
+        self.inspector.finish_saving()
         if not self.inspector.maybe_save():
             event.ignore()
             return
@@ -678,6 +679,7 @@ class MainWindow(QMainWindow):
             if dont_ask.isChecked():
                 self.settings.set("general/confirm_trash", False)
 
+        self.inspector.finish_saving()
         self.inspector.release(paths)
         self.inspector.show_paths([])  # discards edits to items being deleted
         self._shown_paths = []

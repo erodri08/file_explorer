@@ -1,7 +1,9 @@
 """Audio handler: MP3 / WAV / AIFF / FLAC / OGG / Opus / M4A tags and cover art."""
 
 import base64
+import functools
 import io
+import os
 
 import mutagen
 from mutagen.aiff import AIFF
@@ -67,7 +69,36 @@ def _pair_to_text(pair) -> str:
 
 def _text_to_pair(text):
     num, _, total = text.partition("/")
-    return (int(num), int(total) if total.strip() else 0)
+    return (_mp4_int(num), _mp4_int(total) if total.strip() else 0)
+
+
+def _mp4_int(text) -> int:
+    number = int(text)
+    if not 0 <= number <= 65535:
+        raise ValueError("out of range")
+    return number
+
+
+def _parse_mp4_numbers(values) -> dict:
+    """M4A stores these as numbers: {atom: value, or None to delete it}."""
+    try:
+        result = {atom: [_text_to_pair(values[key])] if values[key].strip() else None
+                  for key, atom in (("track", "trkn"), ("disc", "disk")) if key in values}
+        if "bpm" in values:
+            result["tmpo"] = [_mp4_int(values["bpm"])] if values["bpm"].strip() else None
+    except ValueError:
+        raise ValueError("Track #, Disc # and BPM must be numbers (e.g. 3 or 3/12).")
+    return result
+
+
+@functools.lru_cache(maxsize=1)
+def _cover_jpeg(path: str, _mtime: int) -> bytes:
+    """The image as an embeddable JPEG (cached: a batch edit reuses one image)."""
+    img = ImageOps.exif_transpose(Image.open(path)).convert("RGB")
+    img.thumbnail((1400, 1400))
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=90)
+    return buf.getvalue()
 
 
 class AudioHandler(BaseHandler):
@@ -189,14 +220,14 @@ class AudioHandler(BaseHandler):
 
     # ---------------- writing ----------------
 
+    def validate(self, values):
+        if self.ext == ".m4a":
+            _parse_mp4_numbers(values)
+
     def save(self, values, date, cover=None):
         cover_bytes = None
         if cover is not None and cover != REMOVE_COVER:
-            img = ImageOps.exif_transpose(Image.open(cover)).convert("RGB")
-            img.thumbnail((1400, 1400))
-            buf = io.BytesIO()
-            img.save(buf, format="JPEG", quality=90)
-            cover_bytes = buf.getvalue()
+            cover_bytes = _cover_jpeg(str(cover), os.stat(cover).st_mtime_ns)
         remove_cover = cover == REMOVE_COVER
 
         if self.ext in ID3_EXTS:
@@ -275,14 +306,8 @@ class AudioHandler(BaseHandler):
         for key, atom in MP4_FREEFORM.items():
             if key in values:
                 put(atom, [MP4FreeForm(values[key].encode())] if values[key] else None)
-        try:
-            for key, atom in (("track", "trkn"), ("disc", "disk")):
-                if key in values:
-                    put(atom, [_text_to_pair(values[key])] if values[key].strip() else None)
-            if "bpm" in values:
-                put("tmpo", [int(values["bpm"])] if values["bpm"].strip() else None)
-        except ValueError:
-            raise ValueError("Track #, Disc # and BPM must be numbers (e.g. 3 or 3/12).")
+        for atom, value in _parse_mp4_numbers(values).items():
+            put(atom, value)
 
         if remove_cover:
             put("covr", None)

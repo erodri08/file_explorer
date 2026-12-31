@@ -21,6 +21,9 @@ built-in video and audio player.
 * **Edit metadata**:
   * **Photos:** title, description, keywords, rating, photographer, camera, lens, GPS.
   * **Audio:** title, artist, album, track/disc, BPM, lyrics, label, ISRC and cover art.
+  * **Several audio files at once:** select them (⌘-click, ⇧-click or ⌘A) to change artist, album artist,
+    album, year, genre, disc, composer, label, comment, cover art and more for all of them. Fields that
+    differ show "Multiple values" and stay as they are unless you type something or press ✕ to clear them.
   * **Videos:** title, artist, show/season/episode, description, location and more.
   * **PDF and Office:** title, author, company, manager, keywords, status and more.
   * The inspector also shows read-only details such as dimensions, duration, codecs, pages and exposure.
@@ -80,6 +83,7 @@ media_manager/
   app.py              entry point
   settings.py         user preferences (QSettings)
   editing.py          save pipeline: rename, metadata, tags, dates, trash
+  batch.py            shared tags of several audio files: read and apply
   macos.py            Finder tags, Created date, Quick Look, Show in Finder
   imaging.py          image format conversion
   config.py, utils.py file types, tool paths, helpers
@@ -94,6 +98,7 @@ media_manager/
     thumbnails.py     threaded thumbnail cache (Quick Look for docs/video)
     sidebar.py        folder tree (Home + drives, loads as you expand)
     inspector.py      preview, player, editors, Save/Revert/Trash
+    batch_field.py    one tag editor for several files
     media_player.py   mini video/audio player
     date_editor.py    labelled date/time fields
     preferences.py    Settings window

@@ -34,6 +34,7 @@ class BaseHandler:
       info()                   -> read-only technical details [(label, value)]
       supports_cover_art()     -> bool
       get_cover_bytes()        -> bytes or None
+      validate(values)         -> raises ValueError if the format can't store them
       save(values, date, cover) -> writes everything in one go
     """
 
@@ -66,6 +67,9 @@ class BaseHandler:
 
     def get_cover_bytes(self) -> Optional[bytes]:
         return None
+
+    def validate(self, values: Dict[str, str]):
+        pass
 
     def save(self, values: Dict[str, str], date: Optional[datetime.datetime],
              cover: CoverAction = None):

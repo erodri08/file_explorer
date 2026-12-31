@@ -1,5 +1,7 @@
 """Right-hand inspector: preview/player, name, tags, information, dates,
-metadata, cover art and conversion — plus Save / Revert / Move to Trash."""
+metadata, cover art and conversion — plus Save / Revert / Move to Trash.
+
+When several audio files are selected it edits their shared tags and cover art."""
 
 import datetime
 import traceback
@@ -7,7 +9,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from PySide6.QtCore import QFileInfo, QObject, QRunnable, QSize, Qt, QThreadPool, Signal
+from PySide6.QtCore import (
+    QEventLoop, QFileInfo, QObject, QRunnable, QSize, Qt, QThreadPool, QTimer, Signal,
+)
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFileDialog, QFileIconProvider, QFormLayout, QFrame,
@@ -16,9 +20,11 @@ from PySide6.QtWidgets import (
 )
 
 from media_manager import config, editing, macos
+from media_manager.batch import AudioBatch, apply_batch, can_batch_edit, is_audio, read_batch
 from media_manager.editing import CREATED, EMBEDDED, MODIFIED, Changes
 from media_manager.handlers import REMOVE_COVER, FieldSpec, get_handler
 from media_manager.imaging import convert_image
+from media_manager.ui.batch_field import BatchFieldEditor
 from media_manager.ui.date_editor import DateTimeEditor
 from media_manager.ui.icons import icon
 from media_manager.ui.media_player import MiniPlayer, VideoSurface
@@ -85,6 +91,9 @@ def load_file(path: Path) -> LoadedFile:
 class _Signals(QObject):
     loaded = Signal(int, object)
     saved = Signal(object, object)  # new path or None, error or None
+    batch_loaded = Signal(int, object, object)  # generation, AudioBatch or None, error or None
+    batch_progress = Signal(int, int)
+    batch_saved = Signal(object)    # BatchResult
 
 
 class _LoadJob(QRunnable):
@@ -106,6 +115,31 @@ class _SaveJob(QRunnable):
             self.signals.saved.emit(editing.apply_changes(self.path, self.changes), None)
         except Exception as e:
             self.signals.saved.emit(None, str(e))
+
+
+class _LoadBatchJob(QRunnable):
+    def __init__(self, generation, paths, signals, cancelled):
+        super().__init__()
+        self.generation, self.paths = generation, paths
+        self.signals, self.cancelled = signals, cancelled
+
+    def run(self):
+        try:
+            batch, error = read_batch(self.paths, self.cancelled), None
+        except Exception as e:
+            batch, error = None, f"Couldn't read these files' details: {e}"
+        if batch or error:
+            self.signals.batch_loaded.emit(self.generation, batch, error)
+
+
+class _SaveBatchJob(QRunnable):
+    def __init__(self, paths, changes, signals):
+        super().__init__()
+        self.paths, self.changes, self.signals = paths, changes, signals
+
+    def run(self):
+        result = apply_batch(self.paths, self.changes, self.signals.batch_progress.emit)
+        self.signals.batch_saved.emit(result)
 
 
 # ---------------- small widgets ----------------
@@ -182,6 +216,7 @@ class Inspector(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.settings = settings
         self.loaded: Optional[LoadedFile] = None
+        self.batch: Optional[AudioBatch] = None  # set when several audio files are shown
         self.paths: List[Path] = []
         self._generation = 0
         self._busy = False
@@ -190,10 +225,15 @@ class Inspector(QWidget):
         self._dates_dirty = False
         self._pending_cover = None
         self.field_widgets: Dict[str, QWidget] = {}
+        self.batch_editors: Dict[str, BatchFieldEditor] = {}
+        self._batch_ok = True
         self._pool = QThreadPool(self)
         self._signals = _Signals()
         self._signals.loaded.connect(self._on_loaded)
         self._signals.saved.connect(self._on_saved)
+        self._signals.batch_loaded.connect(self._on_batch_loaded)
+        self._signals.batch_progress.connect(self._on_batch_progress)
+        self._signals.batch_saved.connect(self._on_batch_saved)
         self._icons = QFileIconProvider()
         self._build()
         settings.changed.connect(self._on_setting)
@@ -399,6 +439,7 @@ class Inspector(QWidget):
         self.paths = list(paths)
         self._generation += 1
         self.loaded = None
+        self.batch = None
         self._set_dirty(False)
         self._dates_dirty = False
         self._pending_cover = None
@@ -406,12 +447,14 @@ class Inspector(QWidget):
             self.player.unload()
 
         has_one_file = len(paths) == 1 and paths[0].is_file()
+        is_batch = can_batch_edit(paths)
+        can_edit = has_one_file or is_batch
         self.placeholder.setVisible(not paths)
         self.splitter.setVisible(bool(paths))
         self.footer.setVisible(bool(paths))
-        self.save_button.setVisible(has_one_file)
-        self.revert_button.setVisible(has_one_file)
-        self.dirty_label.setVisible(has_one_file)
+        self.save_button.setVisible(can_edit)
+        self.revert_button.setVisible(can_edit)
+        self.dirty_label.setVisible(can_edit)
         self.name_edit.setEnabled(has_one_file)
         self.error_label.hide()
         for section in self.sections.values():
@@ -421,6 +464,14 @@ class Inspector(QWidget):
 
         if not has_one_file:
             self._show_summary(paths)
+            if is_batch:
+                self.name_edit.setText(f"{len(paths)} audio files")
+                self.subtitle.setText("Loading…")
+                generation = self._generation
+                self._pool.start(_LoadBatchJob(generation, self.paths, self._signals,
+                                               lambda: generation != self._generation))
+            elif sum(is_audio(p) for p in paths) > 1:
+                self._show_note("To edit songs together, select only audio files.")
             return
         path = paths[0]
         self.name_edit.setText(path.name)
@@ -445,6 +496,10 @@ class Inspector(QWidget):
             self.subtitle.setText(f"{human_size(total)} in files")
         self.trash_button.setText("Move to Trash")
 
+    def _show_note(self, text):
+        self.error_label.setText(text)
+        self.error_label.show()
+
     def _visible(self, key):
         return key in self.settings.get("inspector/visible_sections")
 
@@ -454,8 +509,7 @@ class Inspector(QWidget):
         self.loaded = loaded
         self.subtitle.setText(f"{loaded.kind_text} — {human_size(loaded.size)}")
         if loaded.error:
-            self.error_label.setText(loaded.error)
-            self.error_label.show()
+            self._show_note(loaded.error)
 
         # Preview / player
         if loaded.kind in ("video", "audio"):
@@ -484,6 +538,30 @@ class Inspector(QWidget):
         self.sections["details"].setVisible(self._visible("details") and bool(loaded.fields))
         self.sections["cover"].setVisible(self._visible("cover") and loaded.supports_cover)
         self.sections["convert"].setVisible(self._visible("convert") and loaded.kind == "image")
+        self._set_dirty(False)
+
+    def _on_batch_loaded(self, generation, batch, error):
+        if generation != self._generation:
+            return
+        if error:
+            self.subtitle.setText("")
+            self._show_note(error)
+            return
+        self.batch = batch
+        self.subtitle.setText(f"{human_size(batch.size)} — changes apply to every selected file")
+        _clear_form(self.details_form)
+        self.field_widgets, self.batch_editors = {}, {}
+        for shared in batch.fields:
+            editor = BatchFieldEditor(shared)
+            editor.changed.connect(self._mark_dirty)
+            self.batch_editors[shared.key] = editor
+            self.details_form.addRow(_label(shared.label), editor)
+        cover = QImage.fromData(batch.cover) if batch.cover else None
+        self._show_cover(cover, mixed=batch.covers_mixed)
+        if cover is not None and not cover.isNull():
+            self.image_view.set_poster(cover)
+        self.sections["details"].setVisible(self._visible("details"))
+        self.sections["cover"].setVisible(self._visible("cover"))
         self._set_dirty(False)
 
     def _fill_info(self, loaded):
@@ -518,7 +596,7 @@ class Inspector(QWidget):
 
     def _fill_details(self, loaded):
         _clear_form(self.details_form)
-        self.field_widgets = {}
+        self.field_widgets, self.batch_editors = {}, {}
         for spec in loaded.fields:
             if spec.multiline:
                 widget = QPlainTextEdit(spec.value)
@@ -532,20 +610,26 @@ class Inspector(QWidget):
             self.field_widgets[spec.key] = widget
             self.details_form.addRow(_label(spec.label), widget)
 
-    def _show_cover(self, image: Optional[QImage]):
-        if image is None or image.isNull():
+    def _show_cover(self, image: Optional[QImage], mixed=False):
+        if mixed:
+            self.cover_label.clear()
+            self.cover_label.setText("Multiple\ncovers")
+        elif image is None or image.isNull():
             self.cover_label.clear()
             self.cover_label.setText("No cover")
         else:
             self.cover_label.setPixmap(QPixmap.fromImage(image).scaled(
                 96, 96, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
-        self.remove_cover_button.setEnabled(image is not None and not image.isNull())
+        self.remove_cover_button.setEnabled(
+            mixed or (image is not None and not image.isNull()))
 
     # ---------------- editing state ----------------
 
     def _mark_dirty(self, *_):
         if self.loaded is not None:
             self._set_dirty(True)
+        elif self.batch is not None:
+            self._set_dirty(not self._collect_batch_changes().is_empty())
 
     def _mark_dates_dirty(self):
         if self.loaded is not None:
@@ -559,7 +643,7 @@ class Inspector(QWidget):
         self.dirty_label.setText("Edited" if dirty else "")
 
     def has_unsaved_changes(self) -> bool:
-        return self._dirty and self.loaded is not None
+        return self._dirty and (self.loaded is not None or self.batch is not None)
 
     def _fill_from(self, index):
         value = self.fill_combo.itemData(index)
@@ -568,8 +652,8 @@ class Inspector(QWidget):
             self._mark_dates_dirty()
 
     def revert(self):
-        if self.loaded:
-            self.show_paths([self.loaded.path])
+        if self.loaded or self.batch:
+            self.show_paths(self.paths)
 
     def _pick_cover(self):
         file, _ = QFileDialog.getOpenFileName(self, "Choose Cover Art", str(Path.home()),
@@ -589,7 +673,8 @@ class Inspector(QWidget):
     def _remove_cover(self):
         self._pending_cover = REMOVE_COVER
         self._show_cover(None)
-        self.player.surface.set_poster(self._system_icon(self.loaded.path))
+        for view in (self.image_view, self.player.surface):
+            view.set_poster(self._system_icon(self.paths[0]))
         self._mark_dirty()
 
     def _collect_changes(self) -> Changes:
@@ -621,12 +706,19 @@ class Inspector(QWidget):
             changes.date_targets = targets
         return changes
 
+    def _collect_batch_changes(self) -> Changes:
+        values = {key: editor.new_value() for key, editor in self.batch_editors.items()}
+        return Changes(values={k: v for k, v in values.items() if v is not None},
+                       cover=self._pending_cover)
+
     # ---------------- saving ----------------
 
     def save(self, wait=False) -> bool:
         """Save edits. With wait=True, blocks until done (used when switching files)."""
         if not self.has_unsaved_changes() or self._busy:
             return True
+        if self.batch is not None:
+            return self._save_batch(wait)
         changes = self._collect_changes()
         if changes.is_empty():
             self._set_dirty(False)
@@ -660,11 +752,68 @@ class Inspector(QWidget):
         if error:
             self._set_dirty(True)
             QMessageBox.warning(self, "Couldn't save changes", error)
+            self._show_queued()
             return
         self._after_save(old_path, new_path)
         if self._queued is not None:
+            self._queued = [new_path if p == old_path else p for p in self._queued]
+            self._show_queued()
+
+    def _show_queued(self):
+        """Show whatever was selected while a save was running."""
+        if self._queued is not None:
             queued, self._queued = self._queued, None
-            self.show_paths([new_path if p == old_path else p for p in queued])
+            self.show_paths(queued)
+
+    def _save_batch(self, wait) -> bool:
+        changes = self._collect_batch_changes()
+        self._busy = True
+        self.setEnabled(False)
+        self._on_batch_progress(0, len(self.paths))
+        self._pool.start(_SaveBatchJob(self.paths, changes, self._signals))
+        if wait:
+            self.finish_saving()
+            return self._batch_ok
+        return True
+
+    def finish_saving(self):
+        """Wait for a running save. The window keeps painting but ignores input."""
+        if not self._busy:
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        loop = QEventLoop()
+        self._signals.saved.connect(loop.quit)
+        self._signals.batch_saved.connect(loop.quit)
+        loop.exec(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
+        QApplication.restoreOverrideCursor()
+
+    def _on_batch_progress(self, done, total):
+        self.dirty_label.setText("Saving…")
+        self.status.emit(f"Saving {done} of {total} files…")
+
+    def _on_batch_saved(self, result):
+        self._busy = False
+        self._batch_ok = not result.errors
+        self.setEnabled(True)
+        count = len(result.saved)
+        if count:
+            self.status.emit(f"Saved changes to {count} file{'s' if count != 1 else ''}")
+            self.show_paths(self.paths)
+        else:
+            self.status.emit("Nothing was saved")
+            self._set_dirty(True)  # keep the edits so they can be corrected
+        if result.errors:
+            # Shown once the event loop is free, so finish_saving() isn't held up by it.
+            QTimer.singleShot(0, lambda: self._report_batch_errors(result))
+        self._show_queued()
+
+    def _report_batch_errors(self, result):
+        lines = [f"{path.name}: {error}" for path, error in result.errors]
+        if len(lines) > 10:
+            lines = lines[:10] + [f"…and {len(lines) - 10} more"]
+        saved = (f"The other {len(result.saved)} were saved." if result.saved
+                 else "No files were changed.")
+        QMessageBox.warning(self, "Couldn't save some files", saved + "\n\n" + "\n".join(lines))
 
     def _after_save(self, old_path, new_path):
         self.status.emit(f"Saved changes to “{new_path.name}”")
@@ -674,11 +823,12 @@ class Inspector(QWidget):
 
     def maybe_save(self) -> bool:
         """Ask about unsaved edits before showing something else. False = cancel."""
-        if not self.has_unsaved_changes():
-            return True
+        if self._busy or not self.has_unsaved_changes():
+            return True  # (while saving, show_paths() waits its turn)
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Icon.Question)
-        box.setText(f"Save changes to “{self.loaded.path.name}”?")
+        what = f"“{self.loaded.path.name}”" if self.loaded else f"{len(self.paths)} audio files"
+        box.setText(f"Save changes to {what}?")
         box.setInformativeText("Your edits will be lost if you don't save them.")
         box.setStandardButtons(QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard
                                | QMessageBox.StandardButton.Cancel)
@@ -727,8 +877,9 @@ class Inspector(QWidget):
         self.converted.emit(str(target))
 
     def _on_setting(self, key):
-        if key == "inspector/visible_sections" and self.loaded and not self._dirty:
-            self.show_paths([self.loaded.path])
+        if key == "inspector/visible_sections" and not self._dirty \
+                and (self.loaded or self.batch):
+            self.show_paths(self.paths)
 
 
 def _clear_form(form: QFormLayout):
