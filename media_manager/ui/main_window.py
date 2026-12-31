@@ -17,6 +17,7 @@ from media_manager.ui import theme
 from media_manager.ui.file_model import KIND, MODIFIED, NAME, SIZE, FileModel
 from media_manager.ui.icons import icon
 from media_manager.ui.inspector import Inspector
+from media_manager.ui.live import LiveUpdater
 from media_manager.ui.path_bar import PathBar
 from media_manager.ui.preferences import PreferencesDialog
 from media_manager.ui.sidebar import FolderTree
@@ -70,6 +71,8 @@ class MainWindow(QMainWindow):
             lambda *_: QApplication.instance().setStyleSheet(theme.build_stylesheet()))
 
         self.navigate(self._start_folder())
+        self.live = LiveUpdater(self)
+        self.live.folder_missing.connect(self._leave_missing_folder)
 
     # ======================= construction =======================
 
@@ -468,6 +471,12 @@ class MainWindow(QMainWindow):
         self._update_status()
         self.view_stack.currentWidget().setFocus()
 
+    def _leave_missing_folder(self):
+        gone = self.current_dir
+        parent = next(p for p in gone.parents if p.is_dir())
+        self.navigate(parent)
+        self.statusBar().showMessage(f"“{gone.name}” was moved, renamed or deleted", 5000)
+
     def go_back(self):
         if self._history_index > 0:
             self._history_index -= 1
@@ -508,6 +517,12 @@ class MainWindow(QMainWindow):
             return
         paths = self.selected_paths()
         if paths == self._shown_paths:
+            return
+        if (paths and self.inspector.batch and self.inspector.has_unsaved_changes()
+                and paths == [p for p in self._shown_paths if p.exists()]):
+            self._shown_paths = paths  # another app deleted some of the selected songs
+            self.inspector.drop_missing(paths)
+            self._update_status()
             return
         if not self.inspector.maybe_save():
             self._restoring_selection = True

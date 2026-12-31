@@ -3,11 +3,12 @@
 import hashlib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 from media_manager import config
 from media_manager.editing import Changes, apply_changes
 from media_manager.handlers import get_handler
+from media_manager.utils import file_signature
 
 # These belong to one song, so writing the same value to a whole selection makes no sense.
 PER_SONG_FIELDS = {"title", "subtitle", "track", "isrc", "lyrics"}
@@ -38,6 +39,7 @@ class AudioBatch:
     size: int = 0
     cover: Optional[bytes] = None  # only when every file has this same cover
     covers_mixed: bool = False     # different covers, or some files without one
+    signatures: Dict[Path, tuple] = field(default_factory=dict, compare=False)
 
 
 @dataclass
@@ -63,6 +65,7 @@ def read_batch(paths: List[Path],
     for path in paths:
         if cancelled():
             return None
+        batch.signatures[path] = file_signature(path)  # before reading, so no change is missed
         handler = get_handler(path)
         batch.size += path.stat().st_size
         for spec in handler.fields():

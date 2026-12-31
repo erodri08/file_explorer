@@ -12,13 +12,16 @@ from typing import Optional
 from PySide6.QtCore import QFileInfo, QSize, QStorageInfo, Qt, QTimer, Signal
 from PySide6.QtWidgets import QApplication, QFileIconProvider, QMenu, QTreeWidget, QTreeWidgetItem
 
+from media_manager.utils import file_signature
+
 PATH_ROLE = Qt.ItemDataRole.UserRole
 LOADED_ROLE = Qt.ItemDataRole.UserRole + 1
+MTIME_ROLE = Qt.ItemDataRole.UserRole + 2  # the folder's timestamp when it was listed
 PACKAGE_SUFFIXES = {".app", ".bundle", ".framework", ".photoslibrary", ".plugin", ".kext",
                     ".pages", ".numbers", ".key", ".rtfd", ".musiclibrary", ".imovielibrary"}
 
 
-def _subfolders(path: str, show_hidden: bool):
+def list_subfolders(path: str, show_hidden: bool):
     """Names of the visible subfolders of `path`, sorted like Finder."""
     result = []
     try:
@@ -40,6 +43,26 @@ def _subfolders(path: str, show_hidden: bool):
     except OSError:
         pass
     return sorted(result, key=str.lower)
+
+
+def list_roots():
+    """[(path, label)] for the Home folder and every mounted drive."""
+    home = str(Path.home())
+    roots = [(home, Path.home().name)]
+    for vol in QStorageInfo.mountedVolumes():
+        root = vol.rootPath()
+        if not (vol.isValid() and vol.isReady()):
+            continue
+        if root == "/":
+            roots.append((root, vol.displayName() or "Macintosh HD"))
+        elif root.startswith("/Volumes/"):
+            roots.append((root, vol.displayName() or Path(root).name))
+    return roots
+
+
+def _mtime(path: str) -> Optional[int]:
+    signature = file_signature(Path(path))
+    return signature[0] if signature else None
 
 
 class FolderTree(QTreeWidget):
@@ -80,24 +103,10 @@ class FolderTree(QTreeWidget):
         item.setChildIndicatorPolicy(QTreeWidgetItem.ChildIndicatorPolicy.ShowIndicator)
         return item
 
-    @staticmethod
-    def _roots():
-        home = str(Path.home())
-        roots = [(home, Path.home().name)]
-        for vol in QStorageInfo.mountedVolumes():
-            root = vol.rootPath()
-            if not (vol.isValid() and vol.isReady()):
-                continue
-            if root == "/":
-                roots.append((root, vol.displayName() or "Macintosh HD"))
-            elif root.startswith("/Volumes/"):
-                roots.append((root, vol.displayName() or Path(root).name))
-        return roots
-
     def rebuild(self):
         current = self.current_path()
         self.clear()
-        for path, label in self._roots():
+        for path, label in list_roots():
             self.addTopLevelItem(self._make_item(path, label))
         if current:
             self.highlight(current)
@@ -107,9 +116,10 @@ class FolderTree(QTreeWidget):
             return
         item.setData(0, LOADED_ROLE, True)
         path = item.data(0, PATH_ROLE)
+        item.setData(0, MTIME_ROLE, _mtime(path))
         QApplication.setOverrideCursor(Qt.CursorShape.BusyCursor)
         try:
-            names = _subfolders(path, self.settings.get("view/show_hidden"))
+            names = list_subfolders(path, self.settings.get("view/show_hidden"))
             item.addChildren([self._make_item(os.path.join(path, n), n) for n in names])
         finally:
             QApplication.restoreOverrideCursor()
@@ -118,19 +128,55 @@ class FolderTree(QTreeWidget):
                 QTreeWidgetItem.ChildIndicatorPolicy.DontShowIndicatorWhenChildless)
 
     def refresh(self, path: str):
-        """Reload one folder's children (after creating, renaming or deleting folders)."""
+        """Re-list one folder's children (after creating, renaming or deleting folders)."""
+        if self._find_loaded(path):
+            mtime = _mtime(path)
+            self.sync_children(path, list_subfolders(path, self.settings.get("view/show_hidden")),
+                               mtime)
+
+    def loaded_folders(self):
+        """{path: timestamp when listed} for folders whose children are listed and in view."""
+        found = {}
+
+        def walk(item):
+            if item.data(0, LOADED_ROLE):
+                found[item.data(0, PATH_ROLE)] = item.data(0, MTIME_ROLE)
+                if item.isExpanded():
+                    for i in range(item.childCount()):
+                        walk(item.child(i))
+        for i in range(self.topLevelItemCount()):
+            walk(self.topLevelItem(i))
+        return found
+
+    def sync_children(self, path: str, names, mtime):
+        """Add and remove subfolders to match `names`, leaving the others untouched."""
         for item in self._find_loaded(path):
-            expanded = {item.child(i).text(0) for i in range(item.childCount())
-                        if item.child(i).isExpanded()}
-            was_open = item.isExpanded()
-            item.takeChildren()
-            item.setData(0, LOADED_ROLE, False)
-            item.setChildIndicatorPolicy(QTreeWidgetItem.ChildIndicatorPolicy.ShowIndicator)
-            if was_open:
-                self._load_children(item)
-                for i in range(item.childCount()):
-                    if item.child(i).text(0) in expanded:
-                        item.child(i).setExpanded(True)
+            item.setData(0, MTIME_ROLE, mtime)
+            self._sync(item, [(os.path.join(path, name), name) for name in names])
+            policy = QTreeWidgetItem.ChildIndicatorPolicy
+            item.setChildIndicatorPolicy(policy.ShowIndicator if names
+                                         else policy.DontShowIndicatorWhenChildless)
+
+    def sync_roots(self, roots):
+        """Show newly connected drives and drop ejected ones."""
+        self._sync(self.invisibleRootItem(), roots)
+
+    def _sync(self, parent, wanted):
+        existing = [parent.child(i).data(0, PATH_ROLE) for i in range(parent.childCount())]
+        if existing == [path for path, _ in wanted]:
+            return
+        keep = {path for path, _ in wanted}
+        self._syncing = True  # removing the current item mustn't navigate anywhere
+        try:
+            for i in reversed(range(parent.childCount())):
+                if parent.child(i).data(0, PATH_ROLE) not in keep:
+                    parent.takeChild(i)
+            for i, (path, label) in enumerate(wanted):
+                child = parent.child(i)
+                if child is None or child.data(0, PATH_ROLE) != path:
+                    parent.insertChild(i, self._make_item(path, label))
+        finally:
+            self._syncing = False
 
     def refresh_all(self):
         current = self.current_path()

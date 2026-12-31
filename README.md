@@ -32,6 +32,8 @@ built-in video and audio player.
   Document Created), the Finder Created date, the Modified date, or any combination.
 * **File operations**: rename, duplicate, new folder, Move to Trash (⌘⌫),
   Delete Immediately (⌥⌘⌫), convert image formats.
+* **Live updates**: changes made in other apps show up within a few seconds in the file list, the
+  inspector and the folder tree. Edits you haven't saved are never overwritten.
 * **Customizable** (Media Manager ▸ Settings, ⌘,): light/dark mode, accent colour,
   text size, icon size, default view, inspector sections, hidden files, thumbnails,
   Trash confirmation.
@@ -96,6 +98,7 @@ media_manager/
     main_window.py    toolbar, views, menus, file actions
     file_model.py     background folder listing + Kind/Size columns
     thumbnails.py     threaded thumbnail cache (Quick Look for docs/video)
+    live.py           picks up changes made by other apps
     sidebar.py        folder tree (Home + drives, loads as you expand)
     inspector.py      preview, player, editors, Save/Revert/Trash
     batch_field.py    one tag editor for several files

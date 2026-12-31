@@ -197,6 +197,9 @@ class MiniPlayer(QWidget):
 
     # ---------------- controls ----------------
 
+    def is_playing(self) -> bool:
+        return self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+
     def toggle_play(self):
         if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
             self.player.pause()

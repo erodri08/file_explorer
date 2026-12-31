@@ -29,7 +29,7 @@ from media_manager.ui.date_editor import DateTimeEditor
 from media_manager.ui.icons import icon
 from media_manager.ui.media_player import MiniPlayer, VideoSurface
 from media_manager.ui.thumbnails import make_thumbnail
-from media_manager.utils import file_kind, get_filesystem_dates, human_size, kind_name
+from media_manager.utils import file_kind, file_signature, get_filesystem_dates, human_size, kind_name
 
 PREVIEW_SIZE = 900
 DATE_FMT = "%-d %b %Y at %H:%M:%S"
@@ -56,10 +56,11 @@ class LoadedFile:
     cover: Optional[QImage] = None
     preview: Optional[QImage] = None
     error: Optional[str] = None
+    signature: Optional[tuple] = field(default=None, compare=False)
 
 
 def load_file(path: Path) -> LoadedFile:
-    result = LoadedFile(path=path)
+    result = LoadedFile(path=path, signature=file_signature(path))
     try:
         handler = get_handler(path)
         result.kind = file_kind(path)
@@ -218,7 +219,11 @@ class Inspector(QWidget):
         self.loaded: Optional[LoadedFile] = None
         self.batch: Optional[AudioBatch] = None  # set when several audio files are shown
         self.paths: List[Path] = []
-        self._generation = 0
+        self.generation = 0
+        self._signatures: Optional[Dict[Path, tuple]] = None  # the files as they were when read
+        self._refreshing = False  # quietly re-reading the files already shown
+        self._summary_only = False  # folders or mixed items: nothing to edit
+        self._stale = False       # changed by another app; not re-read yet
         self._busy = False
         self._queued: Optional[List[Path]] = None
         self._dirty = False
@@ -437,9 +442,11 @@ class Inspector(QWidget):
             self._queued = paths
             return
         self.paths = list(paths)
-        self._generation += 1
+        self.generation += 1
         self.loaded = None
         self.batch = None
+        self._signatures = None
+        self._refreshing = self._stale = False
         self._set_dirty(False)
         self._dates_dirty = False
         self._pending_cover = None
@@ -449,6 +456,7 @@ class Inspector(QWidget):
         has_one_file = len(paths) == 1 and paths[0].is_file()
         is_batch = can_batch_edit(paths)
         can_edit = has_one_file or is_batch
+        self._summary_only = not can_edit
         self.placeholder.setVisible(not paths)
         self.splitter.setVisible(bool(paths))
         self.footer.setVisible(bool(paths))
@@ -465,11 +473,9 @@ class Inspector(QWidget):
         if not has_one_file:
             self._show_summary(paths)
             if is_batch:
-                self.name_edit.setText(f"{len(paths)} audio files")
+                self._show_batch_title()
                 self.subtitle.setText("Loading…")
-                generation = self._generation
-                self._pool.start(_LoadBatchJob(generation, self.paths, self._signals,
-                                               lambda: generation != self._generation))
+                self._start_loading()
             elif sum(is_audio(p) for p in paths) > 1:
                 self._show_note("To edit songs together, select only audio files.")
             return
@@ -478,7 +484,19 @@ class Inspector(QWidget):
         self.subtitle.setText("Loading…")
         self.preview_stack.setCurrentWidget(self.image_view)
         self.image_view.set_poster(self._system_icon(path))
-        self._pool.start(_LoadJob(self._generation, path, self._signals))
+        self._start_loading()
+
+    def _start_loading(self):
+        generation = self.generation
+        if len(self.paths) == 1 and self.batch is None:
+            self._pool.start(_LoadJob(generation, self.paths[0], self._signals))
+        else:
+            self._pool.start(_LoadBatchJob(generation, self.paths, self._signals,
+                                           lambda: generation != self.generation))
+
+    def _show_batch_title(self):
+        count = len(self.paths)
+        self.name_edit.setText(f"{count} audio file{'s' if count != 1 else ''}")
 
     def _system_icon(self, path: Path) -> QImage:
         return self._icons.icon(QFileInfo(str(path))).pixmap(QSize(128, 128)).toImage()
@@ -504,9 +522,22 @@ class Inspector(QWidget):
         return key in self.settings.get("inspector/visible_sections")
 
     def _on_loaded(self, generation, loaded: LoadedFile):
-        if generation != self._generation:
+        if generation != self.generation:
             return  # the user has already moved on to another file
+        self._signatures = {loaded.path: loaded.signature}
+        if self._refreshing:
+            self._refreshing = False
+            if self._dirty:
+                self._mark_stale()
+                return
+            if loaded == self.loaded:
+                return
+            if (self.player.current_path == loaded.path and not self.player.is_playing()
+                    and (loaded.size, loaded.modified) != (self.loaded.size, self.loaded.modified)):
+                self.player.unload()  # reopen the new version
+        restore_view = self._remember_view()
         self.loaded = loaded
+        self.error_label.hide()
         self.subtitle.setText(f"{loaded.kind_text} — {human_size(loaded.size)}")
         if loaded.error:
             self._show_note(loaded.error)
@@ -517,6 +548,8 @@ class Inspector(QWidget):
             poster = loaded.preview or self._system_icon(loaded.path)
             if self.player.current_path != loaded.path:
                 self.player.load(loaded.path, poster, has_video=loaded.kind == "video")
+            elif loaded.kind == "audio":
+                self.player.surface.set_poster(poster)
         else:
             self.image_view.set_poster(loaded.preview or self._system_icon(loaded.path))
 
@@ -539,15 +572,26 @@ class Inspector(QWidget):
         self.sections["cover"].setVisible(self._visible("cover") and loaded.supports_cover)
         self.sections["convert"].setVisible(self._visible("convert") and loaded.kind == "image")
         self._set_dirty(False)
+        restore_view()
 
     def _on_batch_loaded(self, generation, batch, error):
-        if generation != self._generation:
+        if generation != self.generation:
             return
         if error:
             self.subtitle.setText("")
             self._show_note(error)
             return
+        self._signatures = batch.signatures
+        if self._refreshing:
+            self._refreshing = False
+            if self._dirty:
+                self._mark_stale()
+                return
+            if batch == self.batch:
+                return
+        restore_view = self._remember_view()
         self.batch = batch
+        self.error_label.hide()
         self.subtitle.setText(f"{human_size(batch.size)} — changes apply to every selected file")
         _clear_form(self.details_form)
         self.field_widgets, self.batch_editors = {}, {}
@@ -558,11 +602,73 @@ class Inspector(QWidget):
             self.details_form.addRow(_label(shared.label), editor)
         cover = QImage.fromData(batch.cover) if batch.cover else None
         self._show_cover(cover, mixed=batch.covers_mixed)
-        if cover is not None and not cover.isNull():
-            self.image_view.set_poster(cover)
+        has_cover = cover is not None and not cover.isNull()
+        self.image_view.set_poster(cover if has_cover else self._system_icon(self.paths[0]))
         self.sections["details"].setVisible(self._visible("details"))
         self.sections["cover"].setVisible(self._visible("cover"))
         self._set_dirty(False)
+        restore_view()
+
+    # ---------------- changes made by other apps ----------------
+
+    def files_checked(self, generation, signatures):
+        """Re-read the shown files if they no longer match what was read."""
+        if generation != self.generation or self._busy or self._refreshing or not signatures:
+            return
+        if None in signatures.values():
+            return  # deleted or renamed: the file list drops them from the selection
+        if self._signatures is None:
+            if self._summary_only:
+                self._signatures = signatures
+            return  # otherwise still loading
+        if signatures != self._signatures:
+            self._signatures = signatures
+            self._stale = True
+        if not self._stale:
+            return
+        if self._dirty:
+            self._mark_stale()
+        elif self._summary_only:
+            self._stale = False
+            self._show_summary(self.paths)
+        else:
+            self._stale = False
+            self._refreshing = True
+            self.generation += 1
+            self._start_loading()
+
+    def drop_missing(self, remaining: List[Path]):
+        """Some selected songs were deleted by another app; keep the edits for the rest."""
+        self.paths = list(remaining)
+        self.generation += 1
+        self._refreshing = False
+        if self._signatures:
+            self._signatures = {p: s for p, s in self._signatures.items() if p in remaining}
+        self._show_batch_title()
+
+    def _can_edit(self) -> bool:
+        return self.loaded is not None or self.batch is not None
+
+    def _mark_stale(self):
+        self._stale = True
+        self._show_note("Changed by another app. Save writes only the fields you edited; "
+                        "Revert loads the new version.")
+
+    def _remember_view(self):
+        """Returns a function that puts back the scroll position and the focused field."""
+        def editors():
+            return {**self.field_widgets, **{k: e.edit for k, e in self.batch_editors.items()}}
+        if not self._can_edit():
+            return lambda: None
+        scroll = self.scroll.verticalScrollBar().value()
+        current = self.window().focusWidget()  # (also right while another app is in front)
+        focused = next((key for key, w in editors().items() if w is current), None)
+
+        def restore():
+            if focused in editors():
+                editors()[focused].setFocus()
+            self.scroll.verticalScrollBar().setValue(scroll)
+        return lambda: QTimer.singleShot(0, restore)  # once the new fields are laid out
 
     def _fill_info(self, loaded):
         _clear_form(self.info_form)
@@ -825,6 +931,10 @@ class Inspector(QWidget):
         """Ask about unsaved edits before showing something else. False = cancel."""
         if self._busy or not self.has_unsaved_changes():
             return True  # (while saving, show_paths() waits its turn)
+        if not any(p.exists() for p in self.paths):
+            self._set_dirty(False)
+            self.status.emit("Unsaved edits were dropped: the file was moved or deleted by another app")
+            return True
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Icon.Question)
         what = f"“{self.loaded.path.name}”" if self.loaded else f"{len(self.paths)} audio files"

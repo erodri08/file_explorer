@@ -66,6 +66,15 @@ def human_size(num_bytes: float) -> str:
     return f"{num_bytes:.1f} PB"
 
 
+def file_signature(path: Path):
+    """Differs whenever a file's contents, tags or dates change. None if it's missing."""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns
+
+
 def get_filesystem_dates(path: Path):
     """Return (modified, created) datetimes for a file on disk."""
     stat = path.stat()
