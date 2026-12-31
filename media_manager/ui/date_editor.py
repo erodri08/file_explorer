@@ -4,10 +4,12 @@ import calendar
 import datetime
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import QComboBox, QGridLayout, QLabel, QSpinBox, QWidget
+from PySide6.QtWidgets import QGridLayout, QLabel, QWidget
+
+from media_manager.ui.no_scroll import NoScrollComboBox, NoScrollSpinBox
 
 
-class _PaddedSpinBox(QSpinBox):
+class _PaddedSpinBox(NoScrollSpinBox):
     """Shows 07 rather than 7."""
 
     def textFromValue(self, value):
@@ -19,9 +21,9 @@ class DateTimeEditor(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.year = QSpinBox()
+        self.year = NoScrollSpinBox()
         self.year.setRange(1800, 2200)
-        self.month = QComboBox()
+        self.month = NoScrollComboBox()
         self.month.addItems([f"{i:02d} – {calendar.month_name[i]}" for i in range(1, 13)])
         self.day = _PaddedSpinBox()
         self.day.setRange(1, 31)

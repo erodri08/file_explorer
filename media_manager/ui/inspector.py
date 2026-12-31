@@ -14,7 +14,7 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QFileDialog, QFileIconProvider, QFormLayout, QFrame,
+    QApplication, QCheckBox, QFileDialog, QFileIconProvider, QFormLayout, QFrame,
     QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea,
     QSizePolicy, QSplitter, QStackedWidget, QToolButton, QVBoxLayout, QWidget,
 )
@@ -28,6 +28,7 @@ from media_manager.ui.batch_field import BatchFieldEditor
 from media_manager.ui.date_editor import DateTimeEditor
 from media_manager.ui.icons import icon
 from media_manager.ui.media_player import MiniPlayer, VideoSurface
+from media_manager.ui.no_scroll import NoScrollComboBox
 from media_manager.ui.thumbnails import make_thumbnail
 from media_manager.utils import file_kind, file_signature, get_filesystem_dates, human_size, kind_name
 
@@ -382,7 +383,7 @@ class Inspector(QWidget):
 
         fill_row = QHBoxLayout()
         fill_row.addWidget(_label("Fill from:"))
-        self.fill_combo = QComboBox()
+        self.fill_combo = NoScrollComboBox()
         self.fill_combo.activated.connect(self._fill_from)
         fill_row.addWidget(self.fill_combo, 1)
         now = QPushButton("Now")
@@ -424,7 +425,7 @@ class Inspector(QWidget):
 
     def _build_convert(self):
         row = QHBoxLayout()
-        self.convert_combo = QComboBox()
+        self.convert_combo = NoScrollComboBox()
         button = QPushButton("Convert…")
         button.clicked.connect(self._convert)
         row.addWidget(self.convert_combo, 1)
