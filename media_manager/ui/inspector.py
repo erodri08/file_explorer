@@ -422,6 +422,11 @@ class Inspector(QWidget):
         row.addLayout(buttons)
         row.addStretch(1)
         self.sections["cover"].body_layout.addLayout(row)
+        self.reset_cover_button = QPushButton("Reset Cover for Spotify…")
+        self.reset_cover_button.setToolTip(
+            "Re-embeds the cover so Spotify and other players can read it")
+        self.reset_cover_button.clicked.connect(self._reset_cover)
+        self.sections["cover"].body_layout.addWidget(self.reset_cover_button)
 
     def _build_convert(self):
         row = QHBoxLayout()
@@ -571,6 +576,7 @@ class Inspector(QWidget):
         self.sections["dates"].setVisible(self._visible("dates"))
         self.sections["details"].setVisible(self._visible("details") and bool(loaded.fields))
         self.sections["cover"].setVisible(self._visible("cover") and loaded.supports_cover)
+        self.reset_cover_button.setVisible(loaded.kind == "audio")
         self.sections["convert"].setVisible(self._visible("convert") and loaded.kind == "image")
         self._set_dirty(False)
         restore_view()
@@ -607,6 +613,7 @@ class Inspector(QWidget):
         self.image_view.set_poster(cover if has_cover else self._system_icon(self.paths[0]))
         self.sections["details"].setVisible(self._visible("details"))
         self.sections["cover"].setVisible(self._visible("cover"))
+        self.reset_cover_button.show()
         self._set_dirty(False)
         restore_view()
 
@@ -729,6 +736,7 @@ class Inspector(QWidget):
                 96, 96, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
         self.remove_cover_button.setEnabled(
             mixed or (image is not None and not image.isNull()))
+        self.reset_cover_button.setEnabled(self.remove_cover_button.isEnabled())
 
     # ---------------- editing state ----------------
 
@@ -777,6 +785,39 @@ class Inspector(QWidget):
         self.player.surface.set_poster(image)
         self._mark_dirty()
 
+    def _reset_cover(self):
+        if self._busy or not self._can_edit():
+            return
+        if self.batch is not None:
+            what = f"these {len(self.paths)} songs"
+            artist = next((f for f in self.batch.fields if f.key == "artist"), None)
+            no_artist = artist is not None and "" in artist.values
+            warning = "Some of these songs have no Artist."
+        else:
+            what = f"“{self.loaded.path.name}”"
+            artist = self.field_widgets.get("artist")
+            no_artist = artist is not None and not artist.text().strip()
+            warning = "This song has no Artist."
+        text = ("The cover is saved again inside the file as a plain square JPEG of at most "
+                "1000 × 1000 pixels, marked as the front cover, and old or duplicate cover data is "
+                "removed. The sound and other details stay the same.\n\n"
+                "Larger covers are shrunk, which can't be undone.")
+        if self.has_unsaved_changes():
+            text += " Your unsaved edits are saved too."
+        if no_artist:
+            text += f"\n\n{warning} That can also stop Spotify showing the cover, so fill it in."
+        text += ("\n\nAfterwards, in Spotify's settings turn local files off, quit Spotify, "
+                 "reopen it and turn them back on.")
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setText(f"Reset the cover art of {what}?")
+        box.setInformativeText(text)
+        box.setStandardButtons(QMessageBox.StandardButton.Cancel | QMessageBox.StandardButton.Ok)
+        box.button(QMessageBox.StandardButton.Ok).setText("Reset Cover")
+        box.setDefaultButton(QMessageBox.StandardButton.Ok)
+        if box.exec() == QMessageBox.StandardButton.Ok:
+            self.save(rebuild_cover=True)
+
     def _remove_cover(self):
         self._pending_cover = REMOVE_COVER
         self._show_cover(None)
@@ -820,13 +861,14 @@ class Inspector(QWidget):
 
     # ---------------- saving ----------------
 
-    def save(self, wait=False) -> bool:
+    def save(self, wait=False, rebuild_cover=False) -> bool:
         """Save edits. With wait=True, blocks until done (used when switching files)."""
-        if not self.has_unsaved_changes() or self._busy:
+        if self._busy or not (self.has_unsaved_changes() or rebuild_cover):
             return True
         if self.batch is not None:
-            return self._save_batch(wait)
+            return self._save_batch(wait, rebuild_cover)
         changes = self._collect_changes()
+        changes.rebuild_cover = rebuild_cover
         if changes.is_empty():
             self._set_dirty(False)
             return True
@@ -857,7 +899,7 @@ class Inspector(QWidget):
         self.setEnabled(True)
         old_path = self._saving_path
         if error:
-            self._set_dirty(True)
+            self._set_dirty(self._dirty)  # keep any edits so they can be corrected
             QMessageBox.warning(self, "Couldn't save changes", error)
             self._show_queued()
             return
@@ -872,8 +914,9 @@ class Inspector(QWidget):
             queued, self._queued = self._queued, None
             self.show_paths(queued)
 
-    def _save_batch(self, wait) -> bool:
+    def _save_batch(self, wait, rebuild_cover=False) -> bool:
         changes = self._collect_batch_changes()
+        changes.rebuild_cover = rebuild_cover
         self._busy = True
         self.setEnabled(False)
         self._on_batch_progress(0, len(self.paths))
@@ -908,7 +951,7 @@ class Inspector(QWidget):
             self.show_paths(self.paths)
         else:
             self.status.emit("Nothing was saved")
-            self._set_dirty(True)  # keep the edits so they can be corrected
+            self._set_dirty(self._dirty)  # keep any edits so they can be corrected
         if result.errors:
             # Shown once the event loop is free, so finish_saving() isn't held up by it.
             QTimer.singleShot(0, lambda: self._report_batch_errors(result))
@@ -918,7 +961,8 @@ class Inspector(QWidget):
         lines = [f"{path.name}: {error}" for path, error in result.errors]
         if len(lines) > 10:
             lines = lines[:10] + [f"…and {len(lines) - 10} more"]
-        saved = (f"The other {len(result.saved)} were saved." if result.saved
+        count = len(result.saved)
+        saved = (f"The other {count} {'was' if count == 1 else 'were'} saved." if count
                  else "No files were changed.")
         QMessageBox.warning(self, "Couldn't save some files", saved + "\n\n" + "\n".join(lines))
 

@@ -36,6 +36,7 @@ class BaseHandler:
       get_cover_bytes()        -> bytes or None
       validate(values)         -> raises ValueError if the format can't store them
       save(values, date, cover) -> writes everything in one go
+      rebuild_cover()          -> re-embeds the cover in the most compatible form
     """
 
     def __init__(self, path: Path):
@@ -74,6 +75,9 @@ class BaseHandler:
     def save(self, values: Dict[str, str], date: Optional[datetime.datetime],
              cover: CoverAction = None):
         pass
+
+    def rebuild_cover(self):
+        raise ValueError("This file type has no cover art to reset.")
 
 
 class FallbackHandler(BaseHandler):

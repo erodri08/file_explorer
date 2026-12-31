@@ -21,12 +21,14 @@ class Changes:
     new_name: Optional[str] = None
     values: Dict[str, str] = field(default_factory=dict)   # only fields the user changed
     cover: CoverAction = None
+    rebuild_cover: bool = False   # re-embed the cover so other players can read it
     tags: Optional[List[str]] = None
     date: Optional[datetime.datetime] = None
     date_targets: Set[str] = field(default_factory=set)
 
     def is_empty(self) -> bool:
         return (not self.new_name and not self.values and self.cover is None
+                and not self.rebuild_cover
                 and self.tags is None and (self.date is None or not self.date_targets))
 
 
@@ -54,6 +56,8 @@ def apply_changes(path: Path, changes: Changes) -> Path:
         embedded_date = None
     if changes.values or changes.cover is not None or embedded_date is not None:
         handler.save(changes.values, embedded_date, changes.cover)
+    if changes.rebuild_cover:
+        handler.rebuild_cover()
 
     tags = changes.tags if changes.tags is not None else tags_before
     if tags != macos.get_tags(path):

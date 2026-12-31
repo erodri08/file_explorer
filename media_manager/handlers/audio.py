@@ -6,11 +6,13 @@ import io
 import os
 
 import mutagen
+from mutagen._util import delete_bytes
 from mutagen.aiff import AIFF
+from mutagen.apev2 import APENoHeaderError, APEv2
 from mutagen.flac import FLAC, Picture
 from mutagen.id3 import (
     APIC, COMM, ID3, TALB, TBPM, TCOM, TCON, TCOP, TDRC, TENC, TIT1, TIT2, TIT3, TPE1,
-    TPE2, TPOS, TPUB, TRCK, TSRC, USLT, ID3NoHeaderError,
+    TPE2, TPOS, TPUB, TRCK, TSRC, TYER, USLT, ID3NoHeaderError,
 )
 from mutagen.mp4 import MP4, MP4Cover, MP4FreeForm
 from mutagen.oggopus import OggOpus
@@ -30,6 +32,13 @@ COMMON_FIELDS = [
     ("copyright", "Copyright"), ("isrc", "ISRC"), ("encodedby", "Encoded By"),
     ("comment", "Comment"), ("lyrics", "Lyrics"),
 ]
+
+MAX_COVER = 1000   # px; players such as Spotify skip covers that are too heavy
+FRONT_COVER = 3    # ID3/FLAC picture type
+
+# Not official in ID3v2.3, but widely used there (e.g. iTunes' sort names).
+KEEP_IN_V23 = {"TSOA", "TSOP", "TSOT", "TSST", "TMOO", "TPRO", "TDRL", "TDEN", "TDTG", "RVA2"}
+
 MULTILINE = {"comment", "lyrics"}
 
 ID3_FRAMES = {
@@ -94,11 +103,64 @@ def _parse_mp4_numbers(values) -> dict:
 @functools.lru_cache(maxsize=1)
 def _cover_jpeg(path: str, _mtime: int) -> bytes:
     """The image as an embeddable JPEG (cached: a batch edit reuses one image)."""
-    img = ImageOps.exif_transpose(Image.open(path)).convert("RGB")
-    img.thumbnail((1400, 1400))
+    return _to_jpeg(ImageOps.exif_transpose(Image.open(path)))
+
+
+def _to_jpeg(img) -> bytes:
+    """A plain (baseline, RGB, no extra metadata) JPEG that every player can show."""
+    if img.mode in ("RGBA", "LA", "PA") or "transparency" in img.info:
+        img = img.convert("RGBA")
+        img = Image.alpha_composite(Image.new("RGBA", img.size, "white"), img)
+    img = img.convert("RGB")
+    img.thumbnail((MAX_COVER, MAX_COVER), Image.Resampling.LANCZOS)
     buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=90)
+    img.save(buf, format="JPEG", quality=92, progressive=False, icc_profile=None, exif=b"")
     return buf.getvalue()
+
+
+def _clean_cover(data: bytes) -> bytes:
+    """Make an embedded cover a square, plain JPEG. Already clean ones are left as they are."""
+    try:
+        img = Image.open(io.BytesIO(data))
+        img.load()
+    except Exception:
+        raise ValueError("The cover image inside this file is damaged. Choose a new image.")
+    width, height = img.size
+    if (img.format == "JPEG" and img.mode == "RGB" and width == height <= MAX_COVER
+            and not img.info.get("progressive") and not img.getexif()):
+        return data
+    img = ImageOps.exif_transpose(img)
+    if img.mode != "RGB":
+        img = Image.open(io.BytesIO(_to_jpeg(img)))
+    width, height = img.size
+    if width != height:
+        side = max(width, height)
+        if min(width, height) / side > 0.97:  # nearly square: trim a sliver
+            img = ImageOps.fit(img, (min(width, height),) * 2)
+        else:  # keep the whole picture, on a background in its average colour
+            background = img.resize((1, 1), Image.Resampling.BOX).getpixel((0, 0))
+            img = ImageOps.pad(img, (side, side), color=background)
+    return _to_jpeg(img)
+
+
+def _flac_picture(jpeg: bytes) -> Picture:
+    pic = Picture()
+    pic.data, pic.type, pic.mime = jpeg, FRONT_COVER, "image/jpeg"
+    pic.width, pic.height = Image.open(io.BytesIO(jpeg)).size
+    pic.depth = 24
+    return pic
+
+
+def _user_comments(tags):
+    """Comments a person wrote, plain ones first. iTunes also hides volume and gapless
+    playback data in comments (iTunNORM, iTunSMPB…), which must be left alone."""
+    return sorted((f for f in tags.getall("COMM") if not f.desc.startswith("iTun")),
+                  key=lambda f: f.desc != "")
+
+
+def _front(pictures):
+    """The front cover if one is marked as such, else the first picture."""
+    return next((p for p in pictures if p.type == FRONT_COVER), pictures[0] if pictures else None)
 
 
 class AudioHandler(BaseHandler):
@@ -152,14 +214,10 @@ class AudioHandler(BaseHandler):
         for key, cls in ID3_FRAMES.items():
             frame = tags.get(cls.__name__)
             values[key] = str(frame.text[0]) if frame and frame.text else ""
-        for prefix, key in (("COMM", "comment"), ("USLT", "lyrics")):
-            for frame_key in tags.keys():
-                if frame_key.startswith(prefix):
-                    text = tags[frame_key].text  # COMM: list of strings; USLT: one string
-                    if isinstance(text, list):
-                        text = text[0] if text else ""
-                    values[key] = str(text or "")
-                    break
+        comments = _user_comments(tags)
+        values["comment"] = str(comments[0].text[0]) if comments and comments[0].text else ""
+        lyrics = tags.getall("USLT")
+        values["lyrics"] = str(lyrics[0].text or "") if lyrics else ""
         return values
 
     def _read_vorbis(self):
@@ -199,13 +257,12 @@ class AudioHandler(BaseHandler):
         try:
             if self.ext in ID3_EXTS:
                 _container, tags = self._open_id3_container()
-                for key in tags.keys():
-                    if key.startswith("APIC"):
-                        return tags[key].data
+                picture = _front(tags.getall("APIC"))
+                return picture.data if picture else None
             elif self.ext == ".flac":
                 audio = FLAC(str(self.path))
-                if audio.pictures:
-                    return audio.pictures[0].data
+                picture = _front(audio.pictures)
+                return picture.data if picture else None
             elif self.ext in VORBIS_EXTS:
                 blocks = self._open_vorbis().get("metadata_block_picture")
                 if blocks:
@@ -247,7 +304,8 @@ class AudioHandler(BaseHandler):
             else:
                 tags.delall(cls.__name__)
         if "comment" in values:
-            tags.delall("COMM")
+            for frame in _user_comments(tags):
+                del tags[frame.HashKey]
             if values["comment"]:
                 tags.add(COMM(encoding=3, lang="eng", desc="", text=values["comment"]))
         if "lyrics" in values:
@@ -257,12 +315,86 @@ class AudioHandler(BaseHandler):
         if cover_bytes is not None or remove_cover:
             tags.delall("APIC")
         if cover_bytes is not None:
-            tags.add(APIC(encoding=3, mime="image/jpeg", type=3, desc="Cover", data=cover_bytes))
+            # Latin-1 and no description: some players misread anything fancier.
+            tags.add(APIC(encoding=0, mime="image/jpeg", type=FRONT_COVER, desc="",
+                          data=cover_bytes))
 
         if container is None:
-            tags.save(str(self.path), v2_version=3)
+            self._write_mp3_tags(tags)
         else:
             container.save()
+
+    def _write_mp3_tags(self, tags):
+        extras = [frame for frame in tags.values() if frame.FrameID in KEEP_IN_V23]
+        date = str(tags.get("TDRC") or "")
+        tags.update_to_v23()  # e.g. stores the year where ID3v2.3 readers look for it
+        if date and len(str(tags.get("TYER") or "")) != 4:  # a date in a nonstandard form, e.g. 20230315
+            tags.delall("TYER")
+            tags.add(TYER(encoding=0, text=date[:4]) if date[:4].isdigit()
+                     else TDRC(encoding=3, text=date))
+        for frame in extras:
+            tags.add(frame)
+        tags.save(str(self.path), v2_version=3)
+
+    def rebuild_cover(self):
+        """Store the cover afresh in the most widely readable form.
+
+        One front cover as a plain, square JPEG. MP3 tags are also rewritten as a
+        single ID3v2.3 block. All other tags and the audio itself are kept.
+        """
+        data = self.get_cover_bytes()
+        if not data:
+            raise ValueError("There's no cover art in this file. Use Choose Image… to add one.")
+        cover = _clean_cover(data)
+        if self.ext == ".mp3":
+            self._merge_stacked_id3()
+            self._drop_ape_covers()
+        if self.ext in ID3_EXTS:
+            self._save_id3({}, cover, False)
+        elif self.ext in VORBIS_EXTS:
+            self._save_vorbis({}, cover, False)
+        elif self.ext == ".m4a":
+            self._save_mp4({}, cover, False)
+
+    def _merge_stacked_id3(self):
+        """Some tools add a second ID3 block behind the first, which confuses players."""
+        try:
+            tags = ID3(str(self.path))
+        except ID3NoHeaderError:
+            return
+        start = end = tags.size
+        with open(self.path, "rb") as f:
+            while True:
+                f.seek(end)
+                header = f.read(10)
+                if len(header) < 10 or header[:3] != b"ID3" or max(header[6:]) > 127:
+                    break
+                size = 10 + sum(b << shift for b, shift in zip(header[6:], (21, 14, 7, 0)))
+                f.seek(end)
+                try:
+                    extra = ID3(io.BytesIO(f.read(size)))
+                except Exception:
+                    break  # not really a tag; leave it alone
+                for frame in extra.values():
+                    if not tags.getall(frame.FrameID):
+                        tags.add(frame)
+                end += size
+        if end > start:
+            with open(self.path, "rb+") as f:
+                delete_bytes(f, end - start, start)
+            self._write_mp3_tags(tags)
+
+    def _drop_ape_covers(self):
+        """Remove a second, possibly outdated cover kept in an APE tag."""
+        try:
+            ape = APEv2(str(self.path))
+        except APENoHeaderError:
+            return
+        covers = [key for key in ape.keys() if key.lower().startswith("cover art")]
+        if covers:
+            for key in covers:
+                del ape[key]
+            ape.save()
 
     def _save_vorbis(self, values, cover_bytes, remove_cover):
         audio = self._open_vorbis()
@@ -280,8 +412,7 @@ class AudioHandler(BaseHandler):
             elif "metadata_block_picture" in audio:
                 del audio["metadata_block_picture"]
         if cover_bytes is not None:
-            pic = Picture()
-            pic.data, pic.type, pic.mime = cover_bytes, 3, "image/jpeg"
+            pic = _flac_picture(cover_bytes)
             if self.ext == ".flac":
                 audio.add_picture(pic)
             else:

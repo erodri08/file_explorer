@@ -24,6 +24,9 @@ built-in video and audio player.
   * **Several audio files at once:** select them (⌘-click, ⇧-click or ⌘A) to change artist, album artist,
     album, year, genre, disc, composer, label, comment, cover art and more for all of them. Fields that
     differ show "Multiple values" and stay as they are unless you type something or press ✕ to clear them.
+  * **Reset Cover for Spotify…** (Cover Art section, one or several songs): for covers that show in this
+    app but are blank in Spotify. Re-embeds the cover as a plain square JPEG (up to 1000 px) marked as the
+    front cover, and removes old or duplicate cover data. The audio isn't touched.
   * **Videos:** title, artist, show/season/episode, description, location and more.
   * **PDF and Office:** title, author, company, manager, keywords, status and more.
   * The inspector also shows read-only details such as dimensions, duration, codecs, pages and exposure.
